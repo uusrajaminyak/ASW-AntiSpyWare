@@ -42,6 +42,57 @@ const DIY_HARDWARE_VENDORS = [
   "seeed",
 ];
 
+export function getLocalDateKey(dateStr: string): string {
+  const d = new Date(dateStr);
+  if (Number.isNaN(d.getTime())) return "unknown";
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+export function getTodayDateKey(): string {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+export function isTodayDate(dateStr: string): boolean {
+  return getLocalDateKey(dateStr) === getTodayDateKey();
+}
+
+export function formatDateHeading(dateKey: string): string {
+  if (dateKey === "unknown") return "Tanggal tidak diketahui";
+  const [y, m, d] = dateKey.split("-").map(Number);
+  const date = new Date(y, (m || 1) - 1, d || 1);
+
+  const yesterday = new Date();
+  yesterday.setDate(yesterday.getDate() - 1);
+  const yesterdayKey = getLocalDateKey(yesterday.toISOString());
+
+  const formatted = date.toLocaleDateString("id-ID", {
+    weekday: "long",
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
+
+  if (dateKey === yesterdayKey) {
+    return `Kemarin · ${formatted}`;
+  }
+  return formatted;
+}
+
+export function formatTodayLabel(): string {
+  return new Date().toLocaleDateString("id-ID", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
+}
+
 export function formatRelativeTime(dateStr: string): string {
   const now = new Date();
   const then = new Date(dateStr);

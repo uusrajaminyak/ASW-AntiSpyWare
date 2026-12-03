@@ -310,3 +310,24 @@ export function IconClock({ className = "w-4 h-4", ...props }: IconProps) {
     </svg>
   );
 }
+
+export function IconCalendar({ className = "w-4 h-4", ...props }: IconProps) {
+  return (
+    <svg
+      className={className}
+      fill="none"
+      viewBox="0 0 24 24"
+      strokeWidth={1.6}
+      stroke="currentColor"
+      aria-hidden="true"
+      {...props}
+    >
+      <rect x="3.25" y="4.75" width="17.5" height="16" rx="2" />
+      <path
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="M8 2.75v3M16 2.75v3M3.5 9.5h17"
+      />
+    </svg>
+  );
+}

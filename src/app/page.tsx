@@ -3,13 +3,25 @@
 import { useEffect, useMemo, useState } from "react";
 import { supabase } from "@/utils/supabase";
 import type { AnalyzedDetection, SafeDevice, ScanLog } from "@/types/scan";
-import { analyzeDetection, hasTrackableMac } from "@/lib/detection-analyzer";
+import {
+  analyzeDetection,
+  formatTodayLabel,
+  getLocalDateKey,
+  getTodayDateKey,
+  hasTrackableMac,
+} from "@/lib/detection-analyzer";
 import { DetectionCard } from "@/components/DetectionCard";
 import { GuidePanel } from "@/components/GuidePanel";
+import {
+  HistoryByDateList,
+  type HistoryDateGroup,
+  type HistoryItem,
+} from "@/components/HistoryByDateList";
 import { MarkSafeModal } from "@/components/MarkSafeModal";
 import { SafeDevicesList } from "@/components/SafeDevicesList";
 import {
   IconAlertTriangle,
+  IconCalendar,
   IconCheck,
   IconHelpCircle,
   IconInfo,
@@ -24,6 +36,7 @@ type TabType =
   | "wifi"
   | "bluetooth"
   | "all"
+  | "history"
   | "safe";
 
 type SortMode = "priority" | "recent";
@@ -41,10 +54,45 @@ interface ToastMessage {
   text: string;
 }
 
+function deduplicateLogs(
+  logs: ScanLog[],
+  safeMap: Map<string, string>,
+): DeduplicatedItem[] {
+  const grouped = new Map<string, DeduplicatedItem>();
+
+  for (const log of logs) {
+    const safeName = log.mac_address ? safeMap.get(log.mac_address) : undefined;
+    const isSafe = Boolean(safeName);
+    const analysis = analyzeDetection(log, isSafe, safeName);
+
+    // Gabungkan sinyal berulang dari perangkat yang sama (atau sensor non-MAC bertipe sama)
+    const key = hasTrackableMac(log.mac_address)
+      ? `${log.threat_type}:${log.mac_address}`
+      : `${log.threat_type}:${analysis.title}`;
+
+    const existing = grouped.get(key);
+    if (existing) {
+      existing.repeatCount += 1;
+    } else {
+      grouped.set(key, {
+        key,
+        log,
+        isSafe,
+        analysis,
+        repeatCount: 1,
+      });
+    }
+  }
+
+  return Array.from(grouped.values());
+}
+
 export default function Dashboard() {
   const [logs, setLogs] = useState<ScanLog[]>([]);
   const [safeDevices, setSafeDevices] = useState<SafeDevice[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [todayKey, setTodayKey] = useState<string>("");
+  const [todayLabel, setTodayLabel] = useState<string>("Hari ini");
   const [locationName, setLocationName] = useState<string>("Mendeteksi...");
   const [showGuide, setShowGuide] = useState(false);
   const [activeTab, setActiveTab] = useState<TabType>("priority");
@@ -76,11 +124,13 @@ export default function Dashboard() {
             .from("scan_logs")
             .select("*")
             .order("created_at", { ascending: false })
-            .limit(50),
+            .limit(200),
           supabase.from("safe_devices").select("*"),
         ]);
 
         if (!mounted) return;
+        setTodayKey(getTodayDateKey());
+        setTodayLabel(formatTodayLabel());
         if (logsRes?.data) setLogs(logsRes.data);
         if (safeRes?.data) setSafeDevices(safeRes.data);
       } finally {
@@ -96,7 +146,7 @@ export default function Dashboard() {
         "postgres_changes",
         { event: "INSERT", schema: "public", table: "scan_logs" },
         (payload: { new: ScanLog }) =>
-          setLogs((prev) => [payload.new, ...prev.slice(0, 49)]),
+          setLogs((prev) => [payload.new, ...prev.slice(0, 199)]),
       )
       .subscribe();
 
@@ -144,39 +194,68 @@ export default function Dashboard() {
     return map;
   }, [safeDevices]);
 
-  // Gabungkan log dari perangkat fisik yang sama (MAC + tipe) agar daftar ringkas & tidak berulang
-  const uniqueDetections = useMemo<DeduplicatedItem[]>(() => {
-    const grouped = new Map<string, DeduplicatedItem>();
+  // Pisahkan log hari ini dengan log hari-hari sebelumnya (Riwayat)
+  const { todayLogs, pastLogsByDate } = useMemo(() => {
+    const currentKey = todayKey || getTodayDateKey();
+    const today: ScanLog[] = [];
+    const pastMap = new Map<string, ScanLog[]>();
 
     for (const log of logs) {
-      const safeName = log.mac_address ? safeMap.get(log.mac_address) : undefined;
-      const isSafe = Boolean(safeName);
-      const key = hasTrackableMac(log.mac_address)
-        ? `${log.threat_type}:${log.mac_address}`
-        : `${log.threat_type}:${log.id}`;
-
-      const existing = grouped.get(key);
-      if (existing) {
-        existing.repeatCount += 1;
+      const key = getLocalDateKey(log.created_at);
+      if (key === currentKey) {
+        today.push(log);
       } else {
-        grouped.set(key, {
-          key,
-          log,
-          isSafe,
-          analysis: analyzeDetection(log, isSafe, safeName),
-          repeatCount: 1,
-        });
+        const list = pastMap.get(key);
+        if (list) list.push(log);
+        else pastMap.set(key, [log]);
       }
     }
 
-    return Array.from(grouped.values());
-  }, [logs, safeMap]);
+    return { todayLogs: today, pastLogsByDate: pastMap };
+  }, [logs, todayKey]);
 
+  const todayDetections = useMemo<DeduplicatedItem[]>(() => {
+    return deduplicateLogs(todayLogs, safeMap);
+  }, [todayLogs, safeMap]);
+
+  // Susun riwayat berdasarkan tanggal (terbaru dulu) dengan deduplikasi per tanggal
+  const historyGroups = useMemo<HistoryDateGroup[]>(() => {
+    const sortedDateKeys = Array.from(pastLogsByDate.keys()).sort((a, b) =>
+      b.localeCompare(a),
+    );
+
+    return sortedDateKeys.map((dateKey) => {
+      const dateLogs = pastLogsByDate.get(dateKey) ?? [];
+      const items: HistoryItem[] = deduplicateLogs(dateLogs, safeMap).sort(
+        (a, b) => {
+          if (b.analysis.riskPriority !== a.analysis.riskPriority) {
+            return b.analysis.riskPriority - a.analysis.riskPriority;
+          }
+          return (
+            new Date(b.log.created_at).getTime() -
+            new Date(a.log.created_at).getTime()
+          );
+        },
+      );
+
+      let urgentCount = 0;
+      let checkCount = 0;
+      for (const item of items) {
+        if (item.isSafe) continue;
+        if (item.analysis.risk === "urgent") urgentCount += 1;
+        else if (item.analysis.risk === "check") checkCount += 1;
+      }
+
+      return { dateKey, items, urgentCount, checkCount };
+    });
+  }, [pastLogsByDate, safeMap]);
+
+  // Metrik utama hanya menghitung hasil hari ini
   const metrics = useMemo(() => {
     let urgentCount = 0;
     let checkCount = 0;
 
-    for (const item of uniqueDetections) {
+    for (const item of todayDetections) {
       if (item.isSafe) continue;
       if (item.analysis.risk === "urgent") urgentCount += 1;
       else if (item.analysis.risk === "check") checkCount += 1;
@@ -187,7 +266,7 @@ export default function Dashboard() {
       checkCount,
       safeCount: safeDevices.length,
     };
-  }, [uniqueDetections, safeDevices.length]);
+  }, [todayDetections, safeDevices.length]);
 
   const tabCounts = useMemo(() => {
     let priority = 0;
@@ -195,7 +274,7 @@ export default function Dashboard() {
     let wifi = 0;
     let bluetooth = 0;
 
-    for (const item of uniqueDetections) {
+    for (const item of todayDetections) {
       if (
         !item.isSafe &&
         (item.analysis.risk === "urgent" || item.analysis.risk === "check")
@@ -220,16 +299,20 @@ export default function Dashboard() {
       cameraTracker,
       wifi,
       bluetooth,
-      all: uniqueDetections.length,
+      all: todayDetections.length,
+      history: historyGroups.length,
       safe: safeDevices.length,
     };
-  }, [uniqueDetections, safeDevices.length]);
+  }, [todayDetections, historyGroups.length, safeDevices.length]);
 
-  const visibleItems = useMemo(() => {
-    const filtered = uniqueDetections.filter(({ isSafe, analysis }) => {
+  const visibleTodayItems = useMemo(() => {
+    const filtered = todayDetections.filter(({ isSafe, analysis }) => {
       switch (activeTab) {
         case "priority":
-          return !isSafe && (analysis.risk === "urgent" || analysis.risk === "check");
+          return (
+            !isSafe &&
+            (analysis.risk === "urgent" || analysis.risk === "check")
+          );
         case "camera_tracker":
           return (
             analysis.category === "camera" ||
@@ -260,7 +343,7 @@ export default function Dashboard() {
     }
 
     return filtered;
-  }, [uniqueDetections, activeTab, sortMode]);
+  }, [todayDetections, activeTab, sortMode]);
 
   const handleConfirmMarkSafe = async (mac: string, customName: string) => {
     setIsSavingSafe(true);
@@ -300,14 +383,14 @@ export default function Dashboard() {
     showToast("success", "Dihapus dari daftar aman.");
   };
 
-  // Ringkasan status yang singkat dan langsung dipahami
+  // Ringkasan status khusus hari ini
   const roomStatus = useMemo(() => {
     if (metrics.urgentCount > 0) {
       return {
         tone: "urgent" as const,
         title: `${metrics.urgentCount} sinyal perlu diperiksa segera`,
         subtitle:
-          "Ada indikasi kamera, pelacak, atau sinyal tersembunyi di sekitar Anda.",
+          "Terdeteksi indikasi kamera, pelacak, atau sinyal tersembunyi hari ini.",
       };
     }
     if (metrics.checkCount > 0) {
@@ -315,16 +398,24 @@ export default function Dashboard() {
         tone: "check" as const,
         title: `${metrics.checkCount} perangkat dekat belum dikenali`,
         subtitle:
-          "Tidak ada indikasi bahaya. Pastikan saja bukan gadget milik Anda.",
+          "Tidak ada indikasi bahaya hari ini. Pastikan saja bukan gadget milik Anda.",
+      };
+    }
+    if (todayDetections.length === 0) {
+      return {
+        tone: "safe" as const,
+        title: "Belum ada pemindaian hari ini",
+        subtitle:
+          "Ruangan terpantau tenang. Data hari sebelumnya tersimpan di tab Riwayat.",
       };
     }
     return {
       tone: "safe" as const,
-      title: "Ruangan terpantau aman",
+      title: "Ruangan terpantau aman hari ini",
       subtitle:
         "Tidak ditemukan indikasi kamera tersembunyi maupun pelacak di sekitar Anda.",
     };
-  }, [metrics.urgentCount, metrics.checkCount]);
+  }, [metrics.urgentCount, metrics.checkCount, todayDetections.length]);
 
   const statusVisual =
     roomStatus.tone === "urgent"
@@ -355,8 +446,11 @@ export default function Dashboard() {
     { id: "wifi", label: "Wi-Fi", count: tabCounts.wifi },
     { id: "bluetooth", label: "Bluetooth", count: tabCounts.bluetooth },
     { id: "all", label: "Semua", count: tabCounts.all },
+    { id: "history", label: "Riwayat", count: tabCounts.history },
     { id: "safe", label: "Perangkat Saya", count: tabCounts.safe },
   ];
+
+  const isTodayFeedTab = activeTab !== "safe" && activeTab !== "history";
 
   return (
     <div className="min-h-screen flex flex-col bg-[#090B0F] text-zinc-100">
@@ -402,34 +496,41 @@ export default function Dashboard() {
 
       {/* ── Main Content ── */}
       <main className="flex-1 max-w-4xl w-full mx-auto px-4 sm:px-6 py-6 space-y-5">
-        {/* ── Compact Room Status Card ── */}
+        {/* ── Compact Room Status Card (Today) ── */}
         <section
-          aria-label="Status ruangan"
+          aria-label="Status ruangan hari ini"
           className="rounded-xl bg-[#11141B] border border-zinc-800 overflow-hidden"
         >
           <div className={`h-[2px] w-full ${statusVisual.accent}`} />
 
-          <div className="p-5 flex items-center gap-4">
-            <div
-              className={`w-11 h-11 rounded-xl border flex items-center justify-center shrink-0 ${statusVisual.iconWrap}`}
-            >
-              {statusVisual.icon}
+          <div className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-center gap-4 min-w-0">
+              <div
+                className={`w-11 h-11 rounded-xl border flex items-center justify-center shrink-0 ${statusVisual.iconWrap}`}
+              >
+                {statusVisual.icon}
+              </div>
+              <div className="min-w-0">
+                <h2 className="text-base sm:text-lg font-semibold text-zinc-100 tracking-tight">
+                  {isLoading ? "Memuat data pemindai..." : roomStatus.title}
+                </h2>
+                <p className="text-xs sm:text-sm text-zinc-400 mt-0.5">
+                  {isLoading
+                    ? "Mengambil pemindaian terbaru dari sensor."
+                    : roomStatus.subtitle}
+                </p>
+              </div>
             </div>
-            <div className="min-w-0">
-              <h2 className="text-base sm:text-lg font-semibold text-zinc-100 tracking-tight">
-                {isLoading ? "Memuat data pemindai..." : roomStatus.title}
-              </h2>
-              <p className="text-xs sm:text-sm text-zinc-400 mt-0.5">
-                {isLoading
-                  ? "Mengambil pemindaian terbaru dari sensor."
-                  : roomStatus.subtitle}
-              </p>
+
+            <div className="inline-flex items-center gap-1.5 text-xs text-zinc-400 bg-[#0D1016] border border-zinc-800 px-2.5 py-1 rounded-md shrink-0 self-start sm:self-center">
+              <IconCalendar className="w-3.5 h-3.5 text-zinc-500" />
+              <span>Hari ini · {todayLabel}</span>
             </div>
           </div>
 
           <div className="grid grid-cols-3 border-t border-zinc-800/80 divide-x divide-zinc-800/80 bg-[#0D1016]">
             <div className="px-4 sm:px-5 py-3">
-              <p className="text-[11px] text-zinc-500">Bahaya</p>
+              <p className="text-[11px] text-zinc-500">Bahaya (Hari ini)</p>
               <p
                 className={`text-lg font-semibold tabular-nums mt-0.5 ${
                   metrics.urgentCount > 0 ? "text-red-400" : "text-zinc-200"
@@ -439,7 +540,7 @@ export default function Dashboard() {
               </p>
             </div>
             <div className="px-4 sm:px-5 py-3">
-              <p className="text-[11px] text-zinc-500">Perlu Cek</p>
+              <p className="text-[11px] text-zinc-500">Perlu Cek (Hari ini)</p>
               <p
                 className={`text-lg font-semibold tabular-nums mt-0.5 ${
                   metrics.checkCount > 0 ? "text-amber-300" : "text-zinc-200"
@@ -460,7 +561,7 @@ export default function Dashboard() {
         {/* ── Expandable Beginner Guide ── */}
         {showGuide && <GuidePanel onClose={() => setShowGuide(false)} />}
 
-        {/* ── Detection Feed ── */}
+        {/* ── Detection Feed & History ── */}
         <section aria-label="Hasil pemindaian" className="space-y-3">
           {/* Tabs + Sort */}
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5">
@@ -497,7 +598,7 @@ export default function Dashboard() {
               })}
             </div>
 
-            {activeTab !== "safe" && (
+            {isTodayFeedTab && (
               <div className="inline-flex rounded-lg border border-zinc-800 bg-[#11141B] p-0.5 self-end md:self-auto">
                 <button
                   type="button"
@@ -525,11 +626,18 @@ export default function Dashboard() {
             )}
           </div>
 
-          {/* List Container */}
+          {/* Content Area */}
           {activeTab === "safe" ? (
             <SafeDevicesList
               devices={safeDevices}
               onRemove={handleRemoveSafeDevice}
+            />
+          ) : activeTab === "history" ? (
+            <HistoryByDateList
+              groups={historyGroups}
+              onRequestMarkSafe={(mac, title) =>
+                setMarkSafeTarget({ mac, title })
+              }
             />
           ) : isLoading ? (
             <div className="rounded-xl bg-[#11141B] border border-zinc-800 divide-y divide-zinc-800/80">
@@ -546,53 +654,70 @@ export default function Dashboard() {
                 </div>
               ))}
             </div>
-          ) : visibleItems.length === 0 ? (
+          ) : visibleTodayItems.length === 0 ? (
             <div className="rounded-xl bg-[#11141B] border border-zinc-800 px-6 py-12 text-center">
               <div className="w-10 h-10 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 flex items-center justify-center mx-auto mb-3">
                 <IconShieldCheck className="w-4 h-4" />
               </div>
               <h3 className="text-sm font-medium text-zinc-200">
-                {activeTab === "priority"
-                  ? "Tidak ada temuan prioritas"
-                  : "Belum ada data di kategori ini"}
+                {todayDetections.length === 0
+                  ? "Belum ada hasil pemindaian hari ini"
+                  : activeTab === "priority"
+                    ? "Tidak ada temuan prioritas hari ini"
+                    : "Belum ada data di kategori ini hari ini"}
               </h3>
               <p className="text-xs text-zinc-500 mt-1">
-                {activeTab === "priority"
-                  ? "Router biasa dan sinyal jauh dapat dilihat di tab Semua."
-                  : "Hasil pemindaian baru akan muncul otomatis di sini."}
+                {todayDetections.length === 0
+                  ? "Data pemindaian hari-hari sebelumnya tersimpan rapi di tab Riwayat."
+                  : activeTab === "priority"
+                    ? "Router biasa dan sinyal jauh hari ini ada di tab Semua."
+                    : "Hasil pemindaian baru akan langsung muncul otomatis."}
               </p>
-              {activeTab === "priority" && tabCounts.all > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("all")}
-                  className="mt-4 px-3 py-1.5 rounded-lg text-xs font-medium text-zinc-300 bg-zinc-800 hover:bg-zinc-700 transition-colors"
-                >
-                  Lihat semua sinyal ({tabCounts.all})
-                </button>
-              )}
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                {activeTab === "priority" && tabCounts.all > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("all")}
+                    className="px-3 py-1.5 rounded-lg text-xs font-medium text-zinc-300 bg-zinc-800 hover:bg-zinc-700 transition-colors"
+                  >
+                    Lihat semua hari ini ({tabCounts.all})
+                  </button>
+                )}
+                {tabCounts.history > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("history")}
+                    className="px-3 py-1.5 rounded-lg text-xs font-medium text-zinc-300 bg-[#0D1016] border border-zinc-800 hover:border-zinc-700 hover:text-white transition-colors"
+                  >
+                    Buka Riwayat ({tabCounts.history} hari)
+                  </button>
+                )}
+              </div>
             </div>
           ) : (
             <div className="rounded-xl bg-[#11141B] border border-zinc-800 overflow-hidden">
               <div className="px-4 sm:px-5 py-2.5 border-b border-zinc-800/80 bg-[#0D1016] flex items-center justify-between text-[11px] text-zinc-500">
                 <span>
-                  Menampilkan {visibleItems.length} perangkat unik
+                  Hari ini · {visibleTodayItems.length} perangkat unik
                 </span>
                 <span>Klik baris untuk detail &amp; saran</span>
               </div>
 
               <div className="divide-y divide-zinc-800/80">
-                {visibleItems.map(({ key, log, isSafe, analysis, repeatCount }) => (
-                  <DetectionCard
-                    key={key}
-                    log={log}
-                    analysis={analysis}
-                    isSafe={isSafe}
-                    repeatCount={repeatCount}
-                    onRequestMarkSafe={(mac, title) =>
-                      setMarkSafeTarget({ mac, title })
-                    }
-                  />
-                ))}
+                {visibleTodayItems.map(
+                  ({ key, log, isSafe, analysis, repeatCount }) => (
+                    <DetectionCard
+                      key={key}
+                      log={log}
+                      analysis={analysis}
+                      isSafe={isSafe}
+                      repeatCount={repeatCount}
+                      onRequestMarkSafe={(mac, title) =>
+                        setMarkSafeTarget({ mac, title })
+                      }
+                    />
+                  ),
+                )}
               </div>
             </div>
           )}
@@ -625,9 +750,7 @@ export default function Dashboard() {
         >
           <span
             className={`w-4 h-4 rounded-full flex items-center justify-center shrink-0 ${
-              toast.type === "success"
-                ? "text-emerald-400"
-                : "text-red-400"
+              toast.type === "success" ? "text-emerald-400" : "text-red-400"
             }`}
           >
             {toast.type === "success" ? (
