@@ -1,10 +1,46 @@
 import type {
   AnalyzedDetection,
+  DetectionCategory,
   DeviceOriginInfo,
   DistanceEstimate,
   RiskLevel,
   ScanLog,
 } from "@/types/scan";
+
+const KNOWN_ROUTER_VENDORS = [
+  "zte",
+  "huawei",
+  "fiberhome",
+  "tp-link",
+  "tplink",
+  "d-link",
+  "dlink",
+  "tenda",
+  "asus",
+  "mikrotik",
+  "nokia",
+  "alcatel",
+  "netgear",
+  "linksys",
+  "ubiquiti",
+  "mercusys",
+  "ruijie",
+  "cisco",
+  "h3c",
+  "zyxel",
+  "sagemcom",
+  "technicolor",
+  "arris",
+  "totolink",
+];
+
+const DIY_HARDWARE_VENDORS = [
+  "espressif",
+  "raspberry",
+  "arduino",
+  "ai-thinker",
+  "seeed",
+];
 
 export function formatRelativeTime(dateStr: string): string {
   const now = new Date();
@@ -17,14 +53,12 @@ export function formatRelativeTime(dateStr: string): string {
   const diffHr = Math.floor(diffMin / 60);
 
   if (diffSec < 45) return "Baru saja";
-  if (diffMin < 60) return `${diffMin} menit lalu`;
+  if (diffMin < 60) return `${diffMin} mnt lalu`;
   if (diffHr < 24) return `${diffHr} jam lalu`;
 
   return then.toLocaleDateString("id-ID", {
     day: "numeric",
     month: "short",
-    hour: "2-digit",
-    minute: "2-digit",
   });
 }
 
@@ -34,10 +68,8 @@ export function formatExactTime(dateStr: string): string {
   return then.toLocaleString("id-ID", {
     day: "numeric",
     month: "short",
-    year: "numeric",
     hour: "2-digit",
     minute: "2-digit",
-    second: "2-digit",
   });
 }
 
@@ -56,8 +88,7 @@ export function extractRssiDistance(
       rssi,
       level: 4,
       label: "Sangat dekat",
-      rangeText: "Sekitar 0–1 meter",
-      plainHint: "Kemungkinan berada tepat di dekat Anda atau di dalam barang bawaan.",
+      shortRange: "< 1 m",
     };
   }
   if (rssi >= -70) {
@@ -65,8 +96,7 @@ export function extractRssiDistance(
       rssi,
       level: 3,
       label: "Dekat",
-      rangeText: "Sekitar 1–3 meter",
-      plainHint: "Kemungkinan masih berada di dalam ruangan yang sama.",
+      shortRange: "1–3 m",
     };
   }
   if (rssi >= -85) {
@@ -74,16 +104,14 @@ export function extractRssiDistance(
       rssi,
       level: 2,
       label: "Agak jauh",
-      rangeText: "Sekitar 3–10 meter",
-      plainHint: "Bisa berasal dari sudut ruangan lain atau ruangan sebelah.",
+      shortRange: "3–10 m",
     };
   }
   return {
     rssi,
     level: 1,
     label: "Jauh",
-    rangeText: "Lebih dari 10 meter",
-    plainHint: "Kemungkinan besar berasal dari luar ruangan atau tetangga.",
+    shortRange: "> 10 m",
   };
 }
 
@@ -93,12 +121,21 @@ function extractEmbeddedVendor(details: string | null): string | null {
   return match ? match[1].trim() : null;
 }
 
-function stripMetadataTags(details: string | null): string | null {
-  if (!details) return null;
-  return details
-    .replace(/\[AMAN\s*-\s*[^\]]+\]\s*/gi, "")
-    .replace(/\[Vendor:\s*[^\]]+\]\s*/gi, "")
+function cleanVendorName(raw: string): string {
+  // Rapikan nama panjang seperti "zte corporation" -> "ZTE"
+  const trimmed = raw
+    .replace(/\b(corporation|corp\.?|co\.?,?\s*ltd\.?|inc\.?|technologies|technology|limited|electronics)\b/gi, "")
+    .replace(/\s+/g, " ")
     .trim();
+
+  if (!trimmed) return raw;
+  if (trimmed.length <= 4) return trimmed.toUpperCase();
+  return trimmed
+    .split(" ")
+    .map((w) =>
+      w.length <= 3 ? w.toUpperCase() : w[0].toUpperCase() + w.slice(1).toLowerCase(),
+    )
+    .join(" ");
 }
 
 export function analyzeDeviceOrigin(
@@ -108,82 +145,76 @@ export function analyzeDeviceOrigin(
   if (!mac || mac === "-") return null;
 
   const embeddedVendor = extractEmbeddedVendor(details);
-  const lowerEmbedded = embeddedVendor?.toLowerCase() ?? "";
+  const lowerVendor = embeddedVendor?.toLowerCase() ?? "";
 
-  // Cek apakah vendor dari API atau OUI lokal termasuk papan sirkuit rakitan (DIY)
-  const isEmbeddedDiy =
-    lowerEmbedded.includes("espressif") ||
-    lowerEmbedded.includes("raspberry") ||
-    lowerEmbedded.includes("arduino") ||
-    lowerEmbedded.includes("ai-thinker");
-
-  if (isEmbeddedDiy && embeddedVendor) {
+  if (
+    embeddedVendor &&
+    DIY_HARDWARE_VENDORS.some((kw) => lowerVendor.includes(kw))
+  ) {
     return {
-      title: "Perangkat elektronik rakitan",
-      summary:
-        "Sinyal ini berasal dari komponen sirkuit rakitan (bukan produk bermerek umum). Komponen jenis ini sering dipakai untuk merakit kamera atau alat pemantau buatan sendiri.",
+      shortLabel: `Alat rakitan (${cleanVendorName(embeddedVendor)})`,
       isSuspiciousHardware: true,
+      isKnownRouter: false,
       rawVendor: embeddedVendor,
     };
   }
 
-  // Deteksi alamat acak (fitur privasi bawaan ponsel/jam pintar modern)
+  if (
+    embeddedVendor &&
+    KNOWN_ROUTER_VENDORS.some((kw) => lowerVendor.includes(kw))
+  ) {
+    return {
+      shortLabel: `Router ${cleanVendorName(embeddedVendor)}`,
+      isSuspiciousHardware: false,
+      isKnownRouter: true,
+      rawVendor: embeddedVendor,
+    };
+  }
+
+  // Randomized MAC (ponsel / smartwatch modern)
   if (/^[0-9A-Fa-f][26aAeE][:-]/.test(mac) && !embeddedVendor) {
     return {
-      title: "Kemungkinan ponsel atau jam pintar",
-      summary:
-        "Pola sinyalnya mirip dengan ponsel modern, tablet, atau smartwatch yang secara otomatis menyamarkan identitasnya demi privasi.",
+      shortLabel: "Mirip ponsel / jam pintar",
       isSuspiciousHardware: false,
+      isKnownRouter: false,
       rawVendor: null,
     };
   }
 
   const prefix = mac.substring(0, 8).toUpperCase().replace(/-/g, ":");
-  const ouiDatabase: Record<string, { name: string; diy: boolean }> = {
-    "A4:C1:38": { name: "Espressif (Modul Rakitan)", diy: true },
-    "24:62:AB": { name: "Espressif (Modul Rakitan)", diy: true },
-    "B8:27:EB": { name: "Raspberry Pi (Mini Komputer Rakitan)", diy: true },
-    "DC:A6:32": { name: "Raspberry Pi (Mini Komputer Rakitan)", diy: true },
-    "00:1A:11": { name: "Google", diy: false },
-    "04:52:F3": { name: "Intel", diy: false },
-    "28:E3:47": { name: "Apple", diy: false },
+  const ouiDatabase: Record<string, { label: string; diy: boolean }> = {
+    "A4:C1:38": { label: "Alat rakitan (Espressif)", diy: true },
+    "24:62:AB": { label: "Alat rakitan (Espressif)", diy: true },
+    "B8:27:EB": { label: "Alat rakitan (Raspberry Pi)", diy: true },
+    "DC:A6:32": { label: "Alat rakitan (Raspberry Pi)", diy: true },
+    "00:1A:11": { label: "Perangkat Google", diy: false },
+    "04:52:F3": { label: "Perangkat Intel", diy: false },
+    "28:E3:47": { label: "Perangkat Apple", diy: false },
   };
 
   const known = ouiDatabase[prefix];
   if (known) {
-    if (known.diy) {
-      return {
-        title: "Perangkat elektronik rakitan",
-        summary:
-          "Sinyal ini berasal dari komponen sirkuit rakitan. Periksa sekitar Anda karena komponen ini kerap digunakan pada kamera tersembunyi rakitan.",
-        isSuspiciousHardware: true,
-        rawVendor: known.name,
-      };
-    }
     return {
-      title: `Perangkat merek ${known.name}`,
-      summary:
-        "Teridentifikasi sebagai perangkat elektronik dari pabrikan resmi. Pastikan apakah ada barang merek ini di sekitar Anda.",
-      isSuspiciousHardware: false,
-      rawVendor: known.name,
+      shortLabel: known.label,
+      isSuspiciousHardware: known.diy,
+      isKnownRouter: false,
+      rawVendor: known.label,
     };
   }
 
   if (embeddedVendor) {
     return {
-      title: `Perangkat bermerek ${embeddedVendor}`,
-      summary:
-        "Berasal dari produsen elektronik resmi. Jika Anda tidak mengenali barang tersebut di ruangan ini, tetap lakukan pengecekan singkat.",
+      shortLabel: cleanVendorName(embeddedVendor),
       isSuspiciousHardware: false,
+      isKnownRouter: false,
       rawVendor: embeddedVendor,
     };
   }
 
   return {
-    title: "Perangkat elektronik umum",
-    summary:
-      "Bisa berupa TV pintar, speaker, router, atau perangkat rumah tangga lain. Jika di ruangan ini tidak ada benda elektronik tersebut, sebaiknya periksa lebih dekat.",
+    shortLabel: "Elektronik umum",
     isSuspiciousHardware: false,
+    isKnownRouter: false,
     rawVendor: null,
   };
 }
@@ -192,258 +223,7 @@ export function hasTrackableMac(mac: string | null): boolean {
   return Boolean(mac && mac.trim() !== "" && mac.trim() !== "-");
 }
 
-export function analyzeDetection(
-  log: ScanLog,
-  isSafe: boolean,
-  safeDeviceName?: string,
-): AnalyzedDetection {
-  const distance = extractRssiDistance(log.details);
-  const origin = analyzeDeviceOrigin(log.mac_address, log.details);
-  const cleanedDetails = stripMetadataTags(log.details);
-
-  if (isSafe) {
-    return {
-      category: mapTypeToCategory(log.threat_type),
-      categoryLabel: mapCategoryLabel(mapTypeToCategory(log.threat_type)),
-      risk: "safe",
-      riskLabel: "Milik Anda",
-      riskPriority: 0,
-      title: safeDeviceName || "Perangkat Pribadi",
-      summary:
-        "Perangkat ini sudah Anda tandai sebagai milik pribadi sehingga tidak lagi dihitung sebagai peringatan.",
-      whyFlagged: "Tercatat dalam daftar perangkat aman Anda.",
-      checkSteps: [],
-      distance,
-      origin,
-      cleanedDetails,
-    };
-  }
-
-  const boostToUrgent = Boolean(origin?.isSuspiciousHardware);
-
-  switch (log.threat_type) {
-    case "OPTIK":
-      return {
-        category: "camera",
-        categoryLabel: "Kamera & Lensa",
-        risk: "urgent",
-        riskLabel: "Periksa segera",
-        riskPriority: 4,
-        title: "Terdeteksi pantulan mirip lensa kamera",
-        summary:
-          "Sensor menangkap pantulan cahaya kecil yang polanya menyerupai lensa kamera tersembunyi.",
-        whyFlagged:
-          "Lensa kamera memantulkan cahaya secara khas meskipun ukurannya sangat kecil dan tersembunyi di balik benda biasa.",
-        checkSteps: [
-          "Redupkan atau matikan lampu ruangan agar pantulan lebih mudah terlihat.",
-          "Nyalakan senter ponsel dan arahkan perlahan ke area mencurigakan (lubang sekrup, bingkai cermin, jam dinding, atau ventilasi).",
-          "Perhatikan jika muncul titik pantulan kecil berwarna merah, biru, atau keunguan.",
-        ],
-        distance,
-        origin,
-        cleanedDetails,
-      };
-
-    case "SNIFFER":
-      return {
-        category: "stream",
-        categoryLabel: "Transmisi Aktif",
-        risk: "urgent",
-        riskLabel: "Periksa segera",
-        riskPriority: 4,
-        title: "Terdeteksi pengiriman data video atau suara yang padat",
-        summary:
-          "Ada perangkat nirkabel di sekitar yang sedang mengirim data sangat aktif secara terus-menerus.",
-        whyFlagged:
-          "Aktivitas pengiriman data berkecepatan tinggi di ruangan yang sepi merupakan ciri khas kamera atau mikrofon yang sedang menyiarkan rekaman langsung.",
-        checkSteps: [
-          "Pastikan tidak ada ponsel, laptop, atau TV di ruangan yang sedang melakukan panggilan video atau streaming.",
-          "Periksa benda elektronik yang tersambung ke listrik (adaptor charger, stopkontak, router tambahan, atau detektor asap).",
-          "Jika menemukan perangkat asing yang mencurigakan, segera tutup lensanya atau cabut dayanya bila aman, lalu laporkan ke pengelola tempat.",
-        ],
-        distance,
-        origin,
-        cleanedDetails,
-      };
-
-    case "TRACKER": {
-      const isApple = Boolean(log.details?.toLowerCase().includes("apple"));
-      const isSamsung = Boolean(log.details?.toLowerCase().includes("samsung"));
-      const brandLabel = isApple
-        ? "Apple AirTag atau perangkat Apple"
-        : isSamsung
-          ? "Samsung SmartTag atau perangkat Samsung"
-          : "alat pelacak lokasi";
-
-      return {
-        category: "tracker",
-        categoryLabel: "Alat Pelacak",
-        risk: "urgent",
-        riskLabel: "Periksa segera",
-        riskPriority: 4,
-        title: "Terdeteksi sinyal alat pelacak lokasi",
-        summary: `Alat menangkap sinyal dari ${brandLabel} yang biasa dipakai untuk melacak posisi benda atau seseorang.`,
-        whyFlagged:
-          "Pelacak berukuran koin ini bisa diselipkan diam-diam di tas, jaket, atau kendaraan tanpa disadari pemiliknya.",
-        checkSteps: [
-          "Pastikan terlebih dahulu sinyal ini bukan berasal dari iPhone, AirTag, atau SmartTag milik Anda sendiri.",
-          "Jika Anda tidak membawa perangkat tersebut, periksa saku tas, koper, mantel, atau sudut kendaraan Anda.",
-          "Jika ini memang barang milik Anda, tekan tombol 'Ini Milik Saya' agar tidak muncul peringatan lagi.",
-        ],
-        distance,
-        origin,
-        cleanedDetails,
-      };
-    }
-
-    case "WIFI": {
-      const isHidden =
-        !log.details || log.details.toLowerCase().includes("hidden ssid");
-
-      if (isHidden) {
-        return {
-          category: "wifi",
-          categoryLabel: "Jaringan Wi-Fi",
-          risk: "urgent",
-          riskLabel: "Periksa segera",
-          riskPriority: 3,
-          title: "Ditemukan sinyal Wi-Fi tersembunyi",
-          summary:
-            "Ada perangkat di sekitar yang memancarkan jaringan Wi-Fi tetapi sengaja menyembunyikan namanya.",
-          whyFlagged:
-            "Sebagian kamera pengintai nirkabel menyembunyikan nama Wi-Fi agar tidak terlihat di daftar Wi-Fi ponsel biasa.",
-          checkSteps: [
-            "Perhatikan perkiraan jarak sinyal di bawah untuk mempersempit area pencarian.",
-            "Periksa benda elektronik yang menghadap ke area pribadi (jam meja, stopkontak ganda, lampu tidur, atau hiasan dinding).",
-            "Jika Anda berada di rumah sendiri dan memang menyembunyikan nama router Wi-Fi pribadi, tandai sebagai 'Ini Milik Saya'.",
-          ],
-          distance,
-          origin,
-          cleanedDetails,
-        };
-      }
-
-      const match = (log.details ?? "").match(/SSID:\s*(.*?)\s*(?:\(|$)/i);
-      const wifiName = match?.[1]?.trim() || "Tidak bernama";
-      const isClose = distance && distance.level >= 3;
-      const risk: RiskLevel = boostToUrgent
-        ? "urgent"
-        : isClose
-          ? "check"
-          : "info";
-
-      return {
-        category: "wifi",
-        categoryLabel: "Jaringan Wi-Fi",
-        risk,
-        riskLabel:
-          risk === "urgent"
-            ? "Periksa segera"
-            : risk === "check"
-              ? "Perlu dicek"
-              : "Informasi",
-        riskPriority: risk === "urgent" ? 3 : risk === "check" ? 2 : 1,
-        title: `Jaringan Wi-Fi "${wifiName}"`,
-        summary: boostToUrgent
-          ? "Jaringan Wi-Fi ini dipancarkan oleh perangkat rakitan yang perlu diwaspadai."
-          : "Terdeteksi sinyal Wi-Fi aktif di sekitar ruangan. Umumnya ini router biasa, namun tetap perhatikan namanya.",
-        whyFlagged:
-          "Beberapa kamera tersembunyi menyamar dengan nama Wi-Fi acak atau nama perangkat rumah tangga (seperti Smart-TV) meski benda tersebut tidak ada di ruangan.",
-        checkSteps: [
-          `Cek apakah nama "${wifiName}" merupakan Wi-Fi resmi tempat Anda berada atau milik ruangan sebelah.`,
-          "Waspadai jika namanya menyerupai perangkat tertentu (misal nama kamera atau TV) padahal tidak ada alat tersebut di ruangan ini.",
-          "Jika ini Wi-Fi milik Anda atau tempat yang Anda kenal, tekan 'Ini Milik Saya'.",
-        ],
-        distance,
-        origin,
-        cleanedDetails,
-      };
-    }
-
-    case "BLE": {
-      const isUnnamed =
-        !log.details || log.details.toLowerCase().includes("unnamed device");
-
-      if (isUnnamed) {
-        const isVeryClose = distance && distance.level >= 4;
-        const risk: RiskLevel =
-          boostToUrgent || isVeryClose ? "check" : "info";
-        return {
-          category: "bluetooth",
-          categoryLabel: "Sinyal Bluetooth",
-          risk: boostToUrgent ? "urgent" : risk,
-          riskLabel: boostToUrgent
-            ? "Periksa segera"
-            : risk === "check"
-              ? "Perlu dicek"
-              : "Informasi",
-          riskPriority: boostToUrgent ? 3 : risk === "check" ? 2 : 1,
-          title: "Perangkat Bluetooth tanpa nama",
-          summary:
-            "Terdeteksi sinyal Bluetooth di sekitar Anda yang tidak menampilkan nama perangkat.",
-          whyFlagged:
-            "Banyak perangkat pribadi (earphone, smartwatch, ponsel) memancarkan sinyal Bluetooth tanpa nama, tetapi sebagian alat pelacak juga bekerja dengan cara serupa.",
-          checkSteps: [
-            "Cek apakah Anda sedang membawa earphone nirkabel (TWS), jam tangan pintar, atau ponsel dengan Bluetooth menyala.",
-            "Jika jaraknya 'Sangat dekat' namun Anda tidak membawa aksesoris Bluetooth, periksa tas atau meja di sekitar Anda.",
-            "Tekan 'Ini Milik Saya' jika Anda yakin ini berasal dari gadget pribadi Anda.",
-          ],
-          distance,
-          origin,
-          cleanedDetails,
-        };
-      }
-
-      const matchBle = (log.details ?? "").match(/Nama:\s*(.*?)\s*(?:\(|$)/i);
-      const bleName = matchBle?.[1]?.trim() || "Tidak diketahui";
-      const risk: RiskLevel = boostToUrgent ? "urgent" : "check";
-
-      return {
-        category: "bluetooth",
-        categoryLabel: "Sinyal Bluetooth",
-        risk,
-        riskLabel: risk === "urgent" ? "Periksa segera" : "Perlu dicek",
-        riskPriority: risk === "urgent" ? 3 : 2,
-        title: `Perangkat Bluetooth "${bleName}"`,
-        summary:
-          "Perangkat Bluetooth ini aktif memancarkan sinyal dari area sekitar Anda.",
-        whyFlagged:
-          "Sinyal Bluetooth biasanya berjarak pendek (dalam satu ruangan), sehingga besar kemungkinan alatnya berada cukup dekat.",
-        checkSteps: [
-          `Pastikan apakah "${bleName}" adalah speaker, TV, earphone, atau ponsel milik Anda atau orang di sekitar.`,
-          "Jika nama perangkat terasa asing dan jaraknya dekat, lihat benda elektronik di sekitar ruangan.",
-          "Jika ini perangkat Anda sendiri, tekan 'Ini Milik Saya' agar tersimpan aman.",
-        ],
-        distance,
-        origin,
-        cleanedDetails,
-      };
-    }
-
-    default:
-      return {
-        category: "other",
-        categoryLabel: "Sinyal Lainnya",
-        risk: boostToUrgent ? "urgent" : "info",
-        riskLabel: boostToUrgent ? "Periksa segera" : "Informasi",
-        riskPriority: boostToUrgent ? 3 : 1,
-        title: "Aktivitas sinyal tidak dikenal",
-        summary:
-          "Alat mencatat adanya aktivitas sinyal nirkabel yang belum masuk kategori utama.",
-        whyFlagged:
-          "Dicatat otomatis sebagai informasi tambahan untuk membantu pemantauan ruangan.",
-        checkSteps: [
-          "Jika Anda berada di tempat umum yang ramai, sinyal ini umumnya wajar.",
-          "Jika berada di ruangan privat, perhatikan apakah sinyal tetap muncul saat perangkat lain dimatikan.",
-        ],
-        distance,
-        origin,
-        cleanedDetails,
-      };
-  }
-}
-
-function mapTypeToCategory(threatType: string): AnalyzedDetection["category"] {
+function mapTypeToCategory(threatType: string): DetectionCategory {
   switch (threatType) {
     case "OPTIK":
       return "camera";
@@ -460,19 +240,235 @@ function mapTypeToCategory(threatType: string): AnalyzedDetection["category"] {
   }
 }
 
-function mapCategoryLabel(category: AnalyzedDetection["category"]): string {
+function mapCategoryLabel(category: DetectionCategory): string {
   switch (category) {
     case "camera":
-      return "Kamera & Lensa";
+      return "Kamera";
     case "tracker":
-      return "Alat Pelacak";
+      return "Pelacak";
     case "stream":
-      return "Transmisi Aktif";
+      return "Transmisi";
     case "wifi":
-      return "Jaringan Wi-Fi";
+      return "Wi-Fi";
     case "bluetooth":
-      return "Sinyal Bluetooth";
+      return "Bluetooth";
     default:
-      return "Sinyal Lainnya";
+      return "Sinyal";
+  }
+}
+
+export function analyzeDetection(
+  log: ScanLog,
+  isSafe: boolean,
+  safeDeviceName?: string,
+): AnalyzedDetection {
+  const distance = extractRssiDistance(log.details);
+  const origin = analyzeDeviceOrigin(log.mac_address, log.details);
+  const category = mapTypeToCategory(log.threat_type);
+  const categoryLabel = mapCategoryLabel(category);
+
+  if (isSafe) {
+    return {
+      category,
+      categoryLabel,
+      risk: "safe",
+      riskLabel: "Aman",
+      riskPriority: 0,
+      title: safeDeviceName || "Perangkat Pribadi",
+      subtitle: "Sudah ditandai sebagai milik Anda",
+      meaning: "Perangkat ini Anda tandai aman sehingga tidak memicu peringatan.",
+      steps: [],
+      distance,
+      origin,
+    };
+  }
+
+  const isDiy = Boolean(origin?.isSuspiciousHardware);
+
+  switch (log.threat_type) {
+    case "OPTIK":
+      return {
+        category: "camera",
+        categoryLabel: "Kamera",
+        risk: "urgent",
+        riskLabel: "Bahaya",
+        riskPriority: 4,
+        title: "Pantulan mirip lensa kamera",
+        subtitle: "Periksa area sekitar secara fisik",
+        meaning:
+          "Sensor menangkap pantulan cahaya kecil yang menyerupai lensa kamera tersembunyi.",
+        steps: [
+          "Matikan lampu ruangan lalu arahkan senter HP ke sudut mencurigakan.",
+          "Cek lubang kecil pada cermin, jam dinding, stopkontak, atau ventilasi.",
+        ],
+        distance,
+        origin,
+      };
+
+    case "SNIFFER":
+      return {
+        category: "stream",
+        categoryLabel: "Transmisi",
+        risk: "urgent",
+        riskLabel: "Bahaya",
+        riskPriority: 4,
+        title: "Pengiriman data video / suara aktif",
+        subtitle: "Aktivitas sinyal sangat padat di sekitar",
+        meaning:
+          "Ada perangkat yang terus-menerus mengirim data padat, mirip kamera atau mikrofon aktif.",
+        steps: [
+          "Pastikan tidak ada HP atau TV di ruangan yang sedang video call / streaming.",
+          "Periksa benda yang tersambung listrik seperti adaptor, jam meja, atau detektor asap.",
+        ],
+        distance,
+        origin,
+      };
+
+    case "TRACKER": {
+      const isApple = Boolean(log.details?.toLowerCase().includes("apple"));
+      const isSamsung = Boolean(log.details?.toLowerCase().includes("samsung"));
+      const name = isApple
+        ? "Pelacak Apple AirTag"
+        : isSamsung
+          ? "Pelacak Samsung SmartTag"
+          : "Alat pelacak lokasi";
+
+      return {
+        category: "tracker",
+        categoryLabel: "Pelacak",
+        risk: "urgent",
+        riskLabel: "Bahaya",
+        riskPriority: 4,
+        title: name,
+        subtitle: origin?.shortLabel || "Sinyal pelacak lokasi terdeteksi",
+        meaning:
+          "Sinyal ini berasal dari alat pelacak yang bisa diselipkan diam-diam di tas atau kendaraan.",
+        steps: [
+          "Pastikan bukan AirTag, SmartTag, atau HP milik Anda sendiri.",
+          "Jika bukan milik Anda, periksa saku tas, koper, atau bagian dalam kendaraan.",
+        ],
+        distance,
+        origin,
+      };
+    }
+
+    case "WIFI": {
+      const isHidden =
+        !log.details || log.details.toLowerCase().includes("hidden ssid");
+
+      if (isHidden) {
+        const isNearby = !distance || distance.level >= 3;
+        const risk: RiskLevel = isDiy || isNearby ? "urgent" : "check";
+        return {
+          category: "wifi",
+          categoryLabel: "Wi-Fi",
+          risk,
+          riskLabel: risk === "urgent" ? "Bahaya" : "Cek",
+          riskPriority: risk === "urgent" ? 3 : 2,
+          title: "Wi-Fi Tersembunyi",
+          subtitle: origin?.shortLabel || "Nama jaringan disembunyikan",
+          meaning: isNearby
+            ? "Wi-Fi tanpa nama terdeteksi cukup dekat. Sebagian kamera rahasia menyembunyikan nama Wi-Fi-nya."
+            : "Wi-Fi tanpa nama terdeteksi agak jauh — bisa dari ruangan sebelah atau HP orang lain.",
+          steps: [
+            "Periksa benda elektronik yang menghadap ruangan (jam, stopkontak, lampu).",
+            "Jika ini Wi-Fi tersembunyi milik Anda sendiri, klik Milik Saya.",
+          ],
+          distance,
+          origin,
+        };
+      }
+
+      const match = (log.details ?? "").match(/SSID:\s*(.*?)\s*(?:\(|$)/i);
+      const wifiName = match?.[1]?.trim() || "Tanpa Nama";
+
+      // Router bermerek resmi (ZTE, Huawei, TP-Link, dll.) dianggap Normal agar tidak bikin panik
+      let risk: RiskLevel = "normal";
+      if (isDiy) {
+        risk = "urgent";
+      } else if (!origin?.isKnownRouter && distance && distance.level >= 4) {
+        risk = "check";
+      }
+
+      const riskLabel =
+        risk === "urgent" ? "Bahaya" : risk === "check" ? "Cek" : "Normal";
+
+      return {
+        category: "wifi",
+        categoryLabel: "Wi-Fi",
+        risk,
+        riskLabel,
+        riskPriority: risk === "urgent" ? 3 : risk === "check" ? 2 : 1,
+        title: wifiName,
+        subtitle: origin?.shortLabel || "Jaringan Wi-Fi sekitar",
+        meaning: isDiy
+          ? "Wi-Fi ini berasal dari papan sirkuit rakitan yang kerap dipakai untuk kamera buatan sendiri."
+          : origin?.isKnownRouter
+            ? "Kemungkinan besar ini router internet biasa di rumah atau ruangan sekitar."
+            : "Sinyal Wi-Fi aktif di sekitar. Pastikan nama jaringan ini wajar dan bukan menyamar.",
+        steps: isDiy
+          ? [
+              "Cari perangkat asing di sekitar ruangan sesuai jarak sinyal.",
+              "Jika Anda sendiri yang menyalakan proyek mikrokontroler, klik Milik Saya.",
+            ]
+          : [
+              "Abaikan jika ini Wi-Fi rumah, kos, hotel, atau tetangga.",
+              "Klik Milik Saya bila ini router milik Anda agar masuk daftar aman.",
+            ],
+        distance,
+        origin,
+      };
+    }
+
+    case "BLE": {
+      const isUnnamed =
+        !log.details || log.details.toLowerCase().includes("unnamed device");
+      const matchBle = (log.details ?? "").match(/Nama:\s*(.*?)\s*(?:\(|$)/i);
+      const bleName = isUnnamed
+        ? "Bluetooth Tanpa Nama"
+        : matchBle?.[1]?.trim() || "Perangkat Bluetooth";
+
+      const isVeryClose = Boolean(distance && distance.level >= 4);
+      const risk: RiskLevel = isDiy ? "urgent" : isVeryClose ? "check" : "normal";
+      const riskLabel =
+        risk === "urgent" ? "Bahaya" : risk === "check" ? "Cek" : "Normal";
+
+      return {
+        category: "bluetooth",
+        categoryLabel: "Bluetooth",
+        risk,
+        riskLabel,
+        riskPriority: risk === "urgent" ? 3 : risk === "check" ? 2 : 1,
+        title: bleName,
+        subtitle: origin?.shortLabel || "Perangkat Bluetooth sekitar",
+        meaning: isUnnamed
+          ? "Sinyal Bluetooth tanpa nama — umumnya HP, earphone (TWS), atau smartwatch, namun bisa juga pelacak."
+          : "Perangkat Bluetooth aktif di sekitar Anda.",
+        steps: [
+          "Pastikan bukan HP, earphone (TWS), smartwatch, atau speaker milik Anda.",
+          "Jika jaraknya sangat dekat dan Anda tidak membawa perangkat tersebut, cek tas atau meja sekitar.",
+        ],
+        distance,
+        origin,
+      };
+    }
+
+    default:
+      return {
+        category: "other",
+        categoryLabel: "Sinyal",
+        risk: isDiy ? "urgent" : "normal",
+        riskLabel: isDiy ? "Bahaya" : "Normal",
+        riskPriority: isDiy ? 3 : 1,
+        title: "Sinyal Tidak Dikenal",
+        subtitle: origin?.shortLabel || "Aktivitas nirkabel",
+        meaning: "Aktivitas sinyal nirkabel tambahan yang terekam sensor.",
+        steps: [
+          "Umumnya aman jika berada di tempat ramai.",
+          "Pantau kembali jika muncul terus-menerus di ruangan sepi.",
+        ],
+        distance,
+        origin,
+      };
   }
 }

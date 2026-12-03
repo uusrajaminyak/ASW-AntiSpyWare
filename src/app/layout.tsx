@@ -15,7 +15,7 @@ const geistMono = Geist_Mono({
 export const metadata: Metadata = {
   title: "Pemantau Privasi Ruangan",
   description:
-    "Dashboard pemantauan keamanan ruangan untuk mendeteksi indikasi kamera tersembunyi, pelacak lokasi, serta sinyal Wi-Fi dan Bluetooth di sekitar Anda.",
+    "Pemantauan keamanan ruangan untuk mendeteksi indikasi kamera tersembunyi, pelacak lokasi, serta sinyal Wi-Fi dan Bluetooth.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
@@ -24,7 +24,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       lang="id"
       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
     >
-      <body className="min-h-full flex flex-col bg-[#F7F8FA] text-neutral-900 font-sans">
+      <body className="min-h-full flex flex-col bg-[#090B0F] text-zinc-100 font-sans">
         {children}
       </body>
     </html>

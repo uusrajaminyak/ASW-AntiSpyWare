@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { supabase } from "@/utils/supabase";
-import type { SafeDevice, ScanLog } from "@/types/scan";
+import type { AnalyzedDetection, SafeDevice, ScanLog } from "@/types/scan";
 import { analyzeDetection, hasTrackableMac } from "@/lib/detection-analyzer";
 import { DetectionCard } from "@/components/DetectionCard";
 import { GuidePanel } from "@/components/GuidePanel";
@@ -19,7 +19,7 @@ import {
 } from "@/components/Icons";
 
 type TabType =
-  | "active"
+  | "priority"
   | "camera_tracker"
   | "wifi"
   | "bluetooth"
@@ -27,6 +27,14 @@ type TabType =
   | "safe";
 
 type SortMode = "priority" | "recent";
+
+interface DeduplicatedItem {
+  key: string;
+  log: ScanLog;
+  isSafe: boolean;
+  analysis: AnalyzedDetection;
+  repeatCount: number;
+}
 
 interface ToastMessage {
   type: "success" | "error";
@@ -37,9 +45,9 @@ export default function Dashboard() {
   const [logs, setLogs] = useState<ScanLog[]>([]);
   const [safeDevices, setSafeDevices] = useState<SafeDevice[]>([]);
   const [isLoading, setIsLoading] = useState(true);
-  const [locationName, setLocationName] = useState<string>("Mendeteksi lokasi...");
+  const [locationName, setLocationName] = useState<string>("Mendeteksi...");
   const [showGuide, setShowGuide] = useState(false);
-  const [activeTab, setActiveTab] = useState<TabType>("active");
+  const [activeTab, setActiveTab] = useState<TabType>("priority");
   const [sortMode, setSortMode] = useState<SortMode>("priority");
   const [markSafeTarget, setMarkSafeTarget] = useState<{
     mac: string;
@@ -54,7 +62,7 @@ export default function Dashboard() {
 
   useEffect(() => {
     if (!toast) return;
-    const timer = setTimeout(() => setToast(null), 4000);
+    const timer = setTimeout(() => setToast(null), 3500);
     return () => clearTimeout(timer);
   }, [toast]);
 
@@ -106,19 +114,19 @@ export default function Dashboard() {
               data.address?.county ||
               data.address?.town ||
               data.address?.village ||
-              "Lokasi terdeteksi";
+              "Lokasi aktif";
             if (mounted) setLocationName(city);
           } catch {
             if (mounted) setLocationName("Lokasi aktif");
           }
         },
         () => {
-          if (mounted) setLocationName("Lokasi tidak dibagikan");
+          if (mounted) setLocationName("Lokasi nonaktif");
         },
       );
     } else {
       queueMicrotask(() => {
-        if (mounted) setLocationName("Lokasi tidak tersedia");
+        if (mounted) setLocationName("Lokasi nonaktif");
       });
     }
 
@@ -136,55 +144,64 @@ export default function Dashboard() {
     return map;
   }, [safeDevices]);
 
-  const analyzedLogs = useMemo(() => {
-    return logs.map((log) => {
+  // Gabungkan log dari perangkat fisik yang sama (MAC + tipe) agar daftar ringkas & tidak berulang
+  const uniqueDetections = useMemo<DeduplicatedItem[]>(() => {
+    const grouped = new Map<string, DeduplicatedItem>();
+
+    for (const log of logs) {
       const safeName = log.mac_address ? safeMap.get(log.mac_address) : undefined;
       const isSafe = Boolean(safeName);
-      const analysis = analyzeDetection(log, isSafe, safeName);
-      return { log, isSafe, analysis };
-    });
-  }, [logs, safeMap]);
+      const key = hasTrackableMac(log.mac_address)
+        ? `${log.threat_type}:${log.mac_address}`
+        : `${log.threat_type}:${log.id}`;
 
-  // Hitung temuan unik berdasarkan MAC (atau jenis temuan untuk sensor tanpa MAC seperti OPTIK/SNIFFER)
-  const metrics = useMemo(() => {
-    const urgentKeys = new Set<string>();
-    const checkKeys = new Set<string>();
-    const todayStr = new Date().toDateString();
-    let todayCount = 0;
-
-    for (const item of analyzedLogs) {
-      const logDate = new Date(item.log.created_at);
-      if (logDate.toDateString() === todayStr) todayCount += 1;
-
-      if (item.isSafe) continue;
-
-      const uniqueKey = hasTrackableMac(item.log.mac_address)
-        ? `${item.log.threat_type}:${item.log.mac_address}`
-        : `${item.log.threat_type}:${item.log.id}`;
-
-      if (item.analysis.risk === "urgent") {
-        urgentKeys.add(uniqueKey);
-      } else if (item.analysis.risk === "check") {
-        checkKeys.add(uniqueKey);
+      const existing = grouped.get(key);
+      if (existing) {
+        existing.repeatCount += 1;
+      } else {
+        grouped.set(key, {
+          key,
+          log,
+          isSafe,
+          analysis: analyzeDetection(log, isSafe, safeName),
+          repeatCount: 1,
+        });
       }
     }
 
+    return Array.from(grouped.values());
+  }, [logs, safeMap]);
+
+  const metrics = useMemo(() => {
+    let urgentCount = 0;
+    let checkCount = 0;
+
+    for (const item of uniqueDetections) {
+      if (item.isSafe) continue;
+      if (item.analysis.risk === "urgent") urgentCount += 1;
+      else if (item.analysis.risk === "check") checkCount += 1;
+    }
+
     return {
-      urgentCount: urgentKeys.size,
-      checkCount: checkKeys.size,
+      urgentCount,
+      checkCount,
       safeCount: safeDevices.length,
-      todayCount,
     };
-  }, [analyzedLogs, safeDevices.length]);
+  }, [uniqueDetections, safeDevices.length]);
 
   const tabCounts = useMemo(() => {
-    let active = 0;
+    let priority = 0;
     let cameraTracker = 0;
     let wifi = 0;
     let bluetooth = 0;
 
-    for (const item of analyzedLogs) {
-      if (!item.isSafe) active += 1;
+    for (const item of uniqueDetections) {
+      if (
+        !item.isSafe &&
+        (item.analysis.risk === "urgent" || item.analysis.risk === "check")
+      ) {
+        priority += 1;
+      }
       if (
         item.analysis.category === "camera" ||
         item.analysis.category === "tracker" ||
@@ -199,20 +216,20 @@ export default function Dashboard() {
     }
 
     return {
-      active,
+      priority,
       cameraTracker,
       wifi,
       bluetooth,
-      all: analyzedLogs.length,
+      all: uniqueDetections.length,
       safe: safeDevices.length,
     };
-  }, [analyzedLogs, safeDevices.length]);
+  }, [uniqueDetections, safeDevices.length]);
 
   const visibleItems = useMemo(() => {
-    const filtered = analyzedLogs.filter(({ isSafe, analysis }) => {
+    const filtered = uniqueDetections.filter(({ isSafe, analysis }) => {
       switch (activeTab) {
-        case "active":
-          return !isSafe;
+        case "priority":
+          return !isSafe && (analysis.risk === "urgent" || analysis.risk === "check");
         case "camera_tracker":
           return (
             analysis.category === "camera" ||
@@ -243,7 +260,7 @@ export default function Dashboard() {
     }
 
     return filtered;
-  }, [analyzedLogs, activeTab, sortMode]);
+  }, [uniqueDetections, activeTab, sortMode]);
 
   const handleConfirmMarkSafe = async (mac: string, customName: string) => {
     setIsSavingSafe(true);
@@ -253,7 +270,7 @@ export default function Dashboard() {
         .insert([{ mac_address: mac, device_name: customName }]);
 
       if (error) {
-        showToast("error", `Gagal menyimpan perangkat: ${error.message}`);
+        showToast("error", `Gagal menyimpan: ${error.message}`);
         return;
       }
 
@@ -262,7 +279,7 @@ export default function Dashboard() {
         return [...prev, { mac_address: mac, device_name: customName }];
       });
       setMarkSafeTarget(null);
-      showToast("success", `"${customName}" disimpan sebagai perangkat aman.`);
+      showToast("success", `"${customName}" ditandai aman.`);
     } finally {
       setIsSavingSafe(false);
     }
@@ -275,70 +292,61 @@ export default function Dashboard() {
       .eq("mac_address", mac);
 
     if (error) {
-      showToast("error", `Gagal menghapus perangkat: ${error.message}`);
+      showToast("error", `Gagal menghapus: ${error.message}`);
       return;
     }
 
     setSafeDevices((prev) => prev.filter((d) => d.mac_address !== mac));
-    showToast("success", "Perangkat dihapus dari daftar aman.");
+    showToast("success", "Dihapus dari daftar aman.");
   };
 
-  // Status ruangan utama yang mudah dipahami dalam 3 detik
+  // Ringkasan status yang singkat dan langsung dipahami
   const roomStatus = useMemo(() => {
     if (metrics.urgentCount > 0) {
       return {
         tone: "urgent" as const,
-        badge: "Perlu perhatian segera",
-        title: `Ditemukan ${metrics.urgentCount} sinyal berisiko tinggi di sekitar Anda`,
-        description:
-          "Alat mendeteksi indikasi yang menyerupai lensa kamera, pelacak lokasi, Wi-Fi tersembunyi, atau perangkat rakitan. Silakan ikuti langkah pengecekan pada daftar di bawah.",
+        title: `${metrics.urgentCount} sinyal perlu diperiksa segera`,
+        subtitle:
+          "Ada indikasi kamera, pelacak, atau sinyal tersembunyi di sekitar Anda.",
       };
     }
     if (metrics.checkCount > 0) {
       return {
         tone: "check" as const,
-        badge: "Perlu pengecekan singkat",
-        title: `Ada ${metrics.checkCount} perangkat di dekat Anda yang belum dikenali`,
-        description:
-          "Tidak ditemukan tanda kamera pengintai atau pelacak berbahaya. Namun ada sinyal Wi-Fi atau Bluetooth cukup dekat — pastikan apakah itu milik Anda atau benda elektronik biasa di ruangan ini.",
+        title: `${metrics.checkCount} perangkat dekat belum dikenali`,
+        subtitle:
+          "Tidak ada indikasi bahaya. Pastikan saja bukan gadget milik Anda.",
       };
     }
     return {
       tone: "safe" as const,
-      badge: "Kondisi aman",
       title: "Ruangan terpantau aman",
-      description:
-        "Tidak ditemukan indikasi kamera tersembunyi, pelacak lokasi, maupun sinyal nirkabel yang mencurigakan di sekitar ruangan saat ini.",
+      subtitle:
+        "Tidak ditemukan indikasi kamera tersembunyi maupun pelacak di sekitar Anda.",
     };
   }, [metrics.urgentCount, metrics.checkCount]);
 
   const statusVisual =
     roomStatus.tone === "urgent"
       ? {
-          border: "border-red-200",
-          topBar: "bg-red-600",
-          iconWrap: "bg-red-50 text-red-700 border-red-100",
-          badge: "bg-red-50 text-red-700 border-red-200",
-          icon: <IconAlertTriangle className="w-6 h-6" />,
+          iconWrap: "bg-red-500/10 text-red-400 border-red-500/20",
+          accent: "bg-red-500",
+          icon: <IconAlertTriangle className="w-5 h-5" />,
         }
       : roomStatus.tone === "check"
         ? {
-            border: "border-amber-200",
-            topBar: "bg-amber-500",
-            iconWrap: "bg-amber-50 text-amber-800 border-amber-100",
-            badge: "bg-amber-50 text-amber-800 border-amber-200",
-            icon: <IconInfo className="w-6 h-6" />,
+            iconWrap: "bg-amber-500/10 text-amber-300 border-amber-500/20",
+            accent: "bg-amber-400",
+            icon: <IconInfo className="w-5 h-5" />,
           }
         : {
-            border: "border-emerald-200",
-            topBar: "bg-emerald-600",
-            iconWrap: "bg-emerald-50 text-emerald-700 border-emerald-100",
-            badge: "bg-emerald-50 text-emerald-700 border-emerald-200",
-            icon: <IconShieldCheck className="w-6 h-6" />,
+            iconWrap: "bg-emerald-500/10 text-emerald-400 border-emerald-500/20",
+            accent: "bg-emerald-500",
+            icon: <IconShieldCheck className="w-5 h-5" />,
           };
 
   const tabs: { id: TabType; label: string; count: number }[] = [
-    { id: "active", label: "Perlu Dicek", count: tabCounts.active },
+    { id: "priority", label: "Prioritas", count: tabCounts.priority },
     {
       id: "camera_tracker",
       label: "Kamera & Pelacak",
@@ -351,47 +359,38 @@ export default function Dashboard() {
   ];
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#F7F8FA] text-neutral-900">
+    <div className="min-h-screen flex flex-col bg-[#090B0F] text-zinc-100">
       {/* ── Top Bar ── */}
-      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-xs border-b border-neutral-200">
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-9 h-9 rounded-lg bg-neutral-900 text-white flex items-center justify-center shrink-0">
-              <IconShieldCheck className="w-5 h-5" />
+      <header className="sticky top-0 z-30 bg-[#090B0F]/90 backdrop-blur-md border-b border-zinc-800/80">
+        <div className="max-w-4xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-8 h-8 rounded-lg bg-zinc-100 text-zinc-950 flex items-center justify-center shrink-0">
+              <IconShieldCheck className="w-4 h-4" />
             </div>
-            <div className="min-w-0">
-              <h1 className="text-sm sm:text-base font-semibold text-neutral-900 tracking-tight truncate">
-                Pemantau Privasi
-              </h1>
-              <p className="text-xs text-neutral-500 hidden sm:block">
-                Pemeriksa keamanan dan sinyal ruangan
-              </p>
-            </div>
+            <h1 className="text-sm font-semibold text-zinc-100 tracking-tight truncate">
+              Pemantau Privasi
+            </h1>
           </div>
 
-          <div className="flex items-center gap-2 sm:gap-3">
-            <div
-              className="hidden md:inline-flex items-center gap-1.5 text-xs text-neutral-600 bg-neutral-100/90 px-3 py-1.5 rounded-lg"
-              title="Lokasi perangkat Anda saat ini"
-            >
-              <IconMapPin className="w-3.5 h-3.5 text-neutral-500" />
-              <span className="max-w-[160px] truncate">{locationName}</span>
+          <div className="flex items-center gap-2">
+            <div className="hidden sm:inline-flex items-center gap-1.5 text-xs text-zinc-400 px-2.5 py-1 rounded-md bg-[#11141B] border border-zinc-800">
+              <IconMapPin className="w-3.5 h-3.5 text-zinc-500" />
+              <span className="max-w-[140px] truncate">{locationName}</span>
             </div>
 
-            <div className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200/80 px-2.5 py-1.5 rounded-lg">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-600" />
-              <span className="hidden sm:inline">Pemindai aktif</span>
-              <span className="sm:hidden">Aktif</span>
+            <div className="inline-flex items-center gap-1.5 text-xs text-emerald-400 px-2.5 py-1 rounded-md bg-emerald-500/10 border border-emerald-500/20">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+              Aktif
             </div>
 
             <button
               type="button"
               onClick={() => setShowGuide((prev) => !prev)}
               aria-expanded={showGuide}
-              className={`inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-lg border transition-colors ${
+              className={`inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-md border transition-colors ${
                 showGuide
-                  ? "bg-neutral-900 text-white border-neutral-900"
-                  : "bg-white text-neutral-700 border-neutral-200 hover:bg-neutral-50"
+                  ? "bg-zinc-100 text-zinc-950 border-zinc-100"
+                  : "bg-[#11141B] text-zinc-300 border-zinc-800 hover:border-zinc-700 hover:text-white"
               }`}
             >
               <IconHelpCircle className="w-3.5 h-3.5" />
@@ -402,135 +401,73 @@ export default function Dashboard() {
       </header>
 
       {/* ── Main Content ── */}
-      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-6">
-        {/* Mobile location row */}
-        <div className="flex md:hidden items-center gap-1.5 text-xs text-neutral-500">
-          <IconMapPin className="w-3.5 h-3.5" />
-          <span>Area pemantauan: {locationName}</span>
-        </div>
-
-        {/* ── Hero: Room Verdict + Integrated Metrics ── */}
+      <main className="flex-1 max-w-4xl w-full mx-auto px-4 sm:px-6 py-6 space-y-5">
+        {/* ── Compact Room Status Card ── */}
         <section
-          aria-label="Ringkasan status ruangan"
-          className={`rounded-xl bg-white border ${statusVisual.border} shadow-xs overflow-hidden`}
+          aria-label="Status ruangan"
+          className="rounded-xl bg-[#11141B] border border-zinc-800 overflow-hidden"
         >
-          <div className={`h-1 w-full ${statusVisual.topBar}`} />
+          <div className={`h-[2px] w-full ${statusVisual.accent}`} />
 
-          <div className="p-5 sm:p-6 flex flex-col sm:flex-row sm:items-start gap-4 sm:gap-5">
+          <div className="p-5 flex items-center gap-4">
             <div
-              className={`w-12 h-12 rounded-xl border flex items-center justify-center shrink-0 ${statusVisual.iconWrap}`}
+              className={`w-11 h-11 rounded-xl border flex items-center justify-center shrink-0 ${statusVisual.iconWrap}`}
             >
               {statusVisual.icon}
             </div>
-
-            <div className="flex-1 min-w-0">
-              <span
-                className={`inline-flex items-center text-xs font-medium px-2.5 py-0.5 rounded-md border ${statusVisual.badge}`}
-              >
-                {roomStatus.badge}
-              </span>
-              <h2 className="text-lg sm:text-xl font-semibold text-neutral-900 tracking-tight mt-2">
-                {isLoading ? "Memuat hasil pemindaian..." : roomStatus.title}
+            <div className="min-w-0">
+              <h2 className="text-base sm:text-lg font-semibold text-zinc-100 tracking-tight">
+                {isLoading ? "Memuat data pemindai..." : roomStatus.title}
               </h2>
-              <p className="text-sm text-neutral-600 mt-1.5 leading-relaxed max-w-3xl">
+              <p className="text-xs sm:text-sm text-zinc-400 mt-0.5">
                 {isLoading
-                  ? "Sedang mengambil data terbaru dari perangkat pemindai ruangan."
-                  : roomStatus.description}
+                  ? "Mengambil pemindaian terbaru dari sensor."
+                  : roomStatus.subtitle}
               </p>
             </div>
           </div>
 
-          {/* Integrated Metric Strip */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 border-t border-neutral-100 divide-y sm:divide-y-0 divide-x divide-neutral-100 bg-neutral-50/50">
-            <div className="px-5 py-3.5">
-              <p className="text-xs text-neutral-500">Periksa segera</p>
+          <div className="grid grid-cols-3 border-t border-zinc-800/80 divide-x divide-zinc-800/80 bg-[#0D1016]">
+            <div className="px-4 sm:px-5 py-3">
+              <p className="text-[11px] text-zinc-500">Bahaya</p>
               <p
-                className={`text-xl font-semibold tabular-nums mt-0.5 ${
-                  metrics.urgentCount > 0
-                    ? "text-red-700"
-                    : "text-neutral-900"
+                className={`text-lg font-semibold tabular-nums mt-0.5 ${
+                  metrics.urgentCount > 0 ? "text-red-400" : "text-zinc-200"
                 }`}
               >
                 {metrics.urgentCount}
               </p>
-              <p className="text-[11px] text-neutral-500 mt-0.5">
-                Risiko tinggi
-              </p>
             </div>
-
-            <div className="px-5 py-3.5">
-              <p className="text-xs text-neutral-500">Perlu dipastikan</p>
+            <div className="px-4 sm:px-5 py-3">
+              <p className="text-[11px] text-zinc-500">Perlu Cek</p>
               <p
-                className={`text-xl font-semibold tabular-nums mt-0.5 ${
-                  metrics.checkCount > 0
-                    ? "text-amber-700"
-                    : "text-neutral-900"
+                className={`text-lg font-semibold tabular-nums mt-0.5 ${
+                  metrics.checkCount > 0 ? "text-amber-300" : "text-zinc-200"
                 }`}
               >
                 {metrics.checkCount}
               </p>
-              <p className="text-[11px] text-neutral-500 mt-0.5">
-                Perangkat di dekat Anda
-              </p>
             </div>
-
-            <div className="px-5 py-3.5">
-              <p className="text-xs text-neutral-500">Perangkat Anda</p>
-              <p className="text-xl font-semibold text-neutral-900 tabular-nums mt-0.5">
+            <div className="px-4 sm:px-5 py-3">
+              <p className="text-[11px] text-zinc-500">Perangkat Aman</p>
+              <p className="text-lg font-semibold text-zinc-200 tabular-nums mt-0.5">
                 {metrics.safeCount}
-              </p>
-              <p className="text-[11px] text-neutral-500 mt-0.5">
-                Sudah ditandai aman
-              </p>
-            </div>
-
-            <div className="px-5 py-3.5">
-              <p className="text-xs text-neutral-500">Pemindaian hari ini</p>
-              <p className="text-xl font-semibold text-neutral-900 tabular-nums mt-0.5">
-                {metrics.todayCount}
-              </p>
-              <p className="text-[11px] text-neutral-500 mt-0.5">
-                Total catatan masuk
               </p>
             </div>
           </div>
         </section>
 
-        {/* ── Beginner Guide Panel (Expandable) ── */}
+        {/* ── Expandable Beginner Guide ── */}
         {showGuide && <GuidePanel onClose={() => setShowGuide(false)} />}
 
-        {/* ── Reassurance Tip for Non-IT Users ── */}
-        {!showGuide && tabCounts.active > 0 && activeTab !== "safe" && (
-          <div className="rounded-xl bg-white border border-neutral-200 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-neutral-600">
-            <div className="flex items-start sm:items-center gap-2">
-              <IconInfo className="w-4 h-4 text-neutral-400 shrink-0 mt-0.5 sm:mt-0" />
-              <p>
-                Tidak semua sinyal di bawah ini berbahaya. Jika Anda mengenali
-                ponsel, earphone, atau Wi-Fi milik sendiri, klik{" "}
-                <span className="font-semibold text-neutral-900">
-                  Ini Milik Saya
-                </span>{" "}
-                agar tidak muncul lagi.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowGuide(true)}
-              className="text-xs font-semibold text-neutral-900 hover:underline shrink-0 self-end sm:self-center"
-            >
-              Cara membaca hasil
-            </button>
-          </div>
-        )}
-
-        {/* ── Detection Feed Section ── */}
-        <section aria-label="Daftar hasil pemindaian" className="space-y-4">
-          {/* Tabs + Sort Controls */}
-          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        {/* ── Detection Feed ── */}
+        <section aria-label="Hasil pemindaian" className="space-y-3">
+          {/* Tabs + Sort */}
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5">
             <div
               role="tablist"
-              aria-label="Filter kategori temuan"
-              className="flex items-center gap-1.5 overflow-x-auto pb-1 lg:pb-0"
+              aria-label="Filter kategori"
+              className="flex items-center gap-1.5 overflow-x-auto pb-1 md:pb-0"
             >
               {tabs.map((tab) => {
                 const isActive = activeTab === tab.id;
@@ -543,16 +480,14 @@ export default function Dashboard() {
                     onClick={() => setActiveTab(tab.id)}
                     className={`shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
                       isActive
-                        ? "bg-neutral-900 text-white border-neutral-900"
-                        : "bg-white text-neutral-600 border-neutral-200 hover:text-neutral-900 hover:border-neutral-300"
+                        ? "bg-zinc-100 text-zinc-950 border-zinc-100"
+                        : "bg-[#11141B] text-zinc-400 border-zinc-800 hover:text-zinc-200 hover:border-zinc-700"
                     }`}
                   >
                     <span>{tab.label}</span>
                     <span
-                      className={`text-[11px] tabular-nums px-1.5 py-0.5 rounded ${
-                        isActive
-                          ? "bg-white/20 text-white"
-                          : "bg-neutral-100 text-neutral-500"
+                      className={`text-[11px] tabular-nums ${
+                        isActive ? "text-zinc-600" : "text-zinc-500"
                       }`}
                     >
                       {tab.count}
@@ -563,99 +498,112 @@ export default function Dashboard() {
             </div>
 
             {activeTab !== "safe" && (
-              <div className="flex items-center gap-2 self-end lg:self-auto">
-                <span className="text-xs text-neutral-500">Urutkan:</span>
-                <div className="inline-flex rounded-lg border border-neutral-200 bg-white p-0.5">
-                  <button
-                    type="button"
-                    onClick={() => setSortMode("priority")}
-                    className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
-                      sortMode === "priority"
-                        ? "bg-neutral-900 text-white"
-                        : "text-neutral-600 hover:text-neutral-900"
-                    }`}
-                  >
-                    Prioritas
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSortMode("recent")}
-                    className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
-                      sortMode === "recent"
-                        ? "bg-neutral-900 text-white"
-                        : "text-neutral-600 hover:text-neutral-900"
-                    }`}
-                  >
-                    Terbaru
-                  </button>
-                </div>
+              <div className="inline-flex rounded-lg border border-zinc-800 bg-[#11141B] p-0.5 self-end md:self-auto">
+                <button
+                  type="button"
+                  onClick={() => setSortMode("priority")}
+                  className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
+                    sortMode === "priority"
+                      ? "bg-zinc-800 text-zinc-100"
+                      : "text-zinc-500 hover:text-zinc-300"
+                  }`}
+                >
+                  Prioritas
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSortMode("recent")}
+                  className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
+                    sortMode === "recent"
+                      ? "bg-zinc-800 text-zinc-100"
+                      : "text-zinc-500 hover:text-zinc-300"
+                  }`}
+                >
+                  Terbaru
+                </button>
               </div>
             )}
           </div>
 
-          {/* Content Area */}
+          {/* List Container */}
           {activeTab === "safe" ? (
             <SafeDevicesList
               devices={safeDevices}
               onRemove={handleRemoveSafeDevice}
             />
           ) : isLoading ? (
-            <div className="space-y-3">
+            <div className="rounded-xl bg-[#11141B] border border-zinc-800 divide-y divide-zinc-800/80">
               {[1, 2, 3].map((n) => (
                 <div
                   key={n}
-                  className="rounded-xl bg-white border border-neutral-200 p-5 animate-pulse"
+                  className="px-5 py-4 flex items-center gap-3.5 animate-pulse"
                 >
-                  <div className="flex items-start gap-3.5">
-                    <div className="w-10 h-10 rounded-lg bg-neutral-100" />
-                    <div className="flex-1 space-y-2.5">
-                      <div className="h-3 w-28 bg-neutral-100 rounded" />
-                      <div className="h-4 w-64 bg-neutral-100 rounded" />
-                      <div className="h-3 w-full max-w-md bg-neutral-100 rounded" />
-                    </div>
+                  <div className="w-9 h-9 rounded-lg bg-zinc-800" />
+                  <div className="flex-1 space-y-2">
+                    <div className="h-3.5 w-44 bg-zinc-800 rounded" />
+                    <div className="h-2.5 w-60 bg-zinc-800/70 rounded" />
                   </div>
                 </div>
               ))}
             </div>
           ) : visibleItems.length === 0 ? (
-            <div className="rounded-xl bg-white border border-neutral-200 px-6 py-14 text-center">
-              <div className="w-11 h-11 rounded-full bg-emerald-50 border border-emerald-100 text-emerald-700 flex items-center justify-center mx-auto mb-3">
-                <IconShieldCheck className="w-5 h-5" />
+            <div className="rounded-xl bg-[#11141B] border border-zinc-800 px-6 py-12 text-center">
+              <div className="w-10 h-10 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 flex items-center justify-center mx-auto mb-3">
+                <IconShieldCheck className="w-4 h-4" />
               </div>
-              <h3 className="text-sm font-semibold text-neutral-900">
-                {activeTab === "active"
-                  ? "Tidak ada temuan yang perlu diperiksa"
-                  : "Belum ada catatan pada kategori ini"}
+              <h3 className="text-sm font-medium text-zinc-200">
+                {activeTab === "priority"
+                  ? "Tidak ada temuan prioritas"
+                  : "Belum ada data di kategori ini"}
               </h3>
-              <p className="text-xs text-neutral-500 mt-1.5 max-w-md mx-auto leading-relaxed">
-                {activeTab === "active"
-                  ? "Perangkat pemindai terus bekerja secara otomatis. Jika ada sinyal baru yang mencurigakan, hasilnya akan langsung muncul di sini."
-                  : "Ketika alat pemindai menangkap sinyal pada kategori ini, informasinya akan tampil secara otomatis."}
+              <p className="text-xs text-zinc-500 mt-1">
+                {activeTab === "priority"
+                  ? "Router biasa dan sinyal jauh dapat dilihat di tab Semua."
+                  : "Hasil pemindaian baru akan muncul otomatis di sini."}
               </p>
+              {activeTab === "priority" && tabCounts.all > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("all")}
+                  className="mt-4 px-3 py-1.5 rounded-lg text-xs font-medium text-zinc-300 bg-zinc-800 hover:bg-zinc-700 transition-colors"
+                >
+                  Lihat semua sinyal ({tabCounts.all})
+                </button>
+              )}
             </div>
           ) : (
-            <div className="space-y-3">
-              {visibleItems.map(({ log, isSafe, analysis }) => (
-                <DetectionCard
-                  key={log.id}
-                  log={log}
-                  analysis={analysis}
-                  isSafe={isSafe}
-                  onRequestMarkSafe={(mac, title) =>
-                    setMarkSafeTarget({ mac, title })
-                  }
-                />
-              ))}
+            <div className="rounded-xl bg-[#11141B] border border-zinc-800 overflow-hidden">
+              <div className="px-4 sm:px-5 py-2.5 border-b border-zinc-800/80 bg-[#0D1016] flex items-center justify-between text-[11px] text-zinc-500">
+                <span>
+                  Menampilkan {visibleItems.length} perangkat unik
+                </span>
+                <span>Klik baris untuk detail &amp; saran</span>
+              </div>
+
+              <div className="divide-y divide-zinc-800/80">
+                {visibleItems.map(({ key, log, isSafe, analysis, repeatCount }) => (
+                  <DetectionCard
+                    key={key}
+                    log={log}
+                    analysis={analysis}
+                    isSafe={isSafe}
+                    repeatCount={repeatCount}
+                    onRequestMarkSafe={(mac, title) =>
+                      setMarkSafeTarget({ mac, title })
+                    }
+                  />
+                ))}
+              </div>
             </div>
           )}
         </section>
       </main>
 
       {/* ── Footer ── */}
-      <footer className="border-t border-neutral-200/80 bg-white mt-12">
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 py-5 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-neutral-500">
+      <footer className="border-t border-zinc-800/70 mt-10">
+        <div className="max-w-4xl mx-auto px-4 sm:px-6 py-4 flex items-center justify-between text-[11px] text-zinc-500">
           <span>Pemantau Privasi Ruangan</span>
-          <span>Data diperbarui otomatis dari perangkat pemindai</span>
+          <span>Pembaruan otomatis aktif</span>
         </div>
       </footer>
 
@@ -673,13 +621,13 @@ export default function Dashboard() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-5 right-5 z-50 max-w-sm rounded-xl bg-neutral-900 text-white px-4 py-3 shadow-lg flex items-center gap-3 text-xs"
+          className="fixed bottom-5 right-5 z-50 max-w-xs rounded-lg bg-zinc-900 border border-zinc-700 text-zinc-100 px-3.5 py-2.5 shadow-xl flex items-center gap-2.5 text-xs"
         >
           <span
-            className={`w-5 h-5 rounded-full flex items-center justify-center shrink-0 ${
+            className={`w-4 h-4 rounded-full flex items-center justify-center shrink-0 ${
               toast.type === "success"
-                ? "bg-emerald-500/20 text-emerald-300"
-                : "bg-red-500/20 text-red-300"
+                ? "text-emerald-400"
+                : "text-red-400"
             }`}
           >
             {toast.type === "success" ? (
@@ -688,12 +636,12 @@ export default function Dashboard() {
               <IconAlertTriangle className="w-3.5 h-3.5" />
             )}
           </span>
-          <span className="leading-snug flex-1">{toast.text}</span>
+          <span className="flex-1">{toast.text}</span>
           <button
             type="button"
             onClick={() => setToast(null)}
-            aria-label="Tutup notifikasi"
-            className="text-neutral-400 hover:text-white transition-colors"
+            aria-label="Tutup"
+            className="text-zinc-500 hover:text-zinc-200 transition-colors"
           >
             <IconX className="w-3.5 h-3.5" />
           </button>

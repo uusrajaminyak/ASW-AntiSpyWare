@@ -1,4 +1,4 @@
-export type RiskLevel = "urgent" | "check" | "info" | "safe";
+export type RiskLevel = "urgent" | "check" | "normal" | "safe";
 
 export type DetectionCategory =
   | "camera"
@@ -26,14 +26,13 @@ export interface DistanceEstimate {
   rssi: number;
   level: 1 | 2 | 3 | 4; // 4 = sangat dekat, 1 = jauh
   label: string;
-  rangeText: string;
-  plainHint: string;
+  shortRange: string;
 }
 
 export interface DeviceOriginInfo {
-  title: string;
-  summary: string;
+  shortLabel: string;
   isSuspiciousHardware: boolean;
+  isKnownRouter: boolean;
   rawVendor: string | null;
 }
 
@@ -44,10 +43,9 @@ export interface AnalyzedDetection {
   riskLabel: string;
   riskPriority: number; // higher = more urgent
   title: string;
-  summary: string;
-  whyFlagged: string;
-  checkSteps: string[];
+  subtitle: string;
+  meaning: string;
+  steps: string[];
   distance: DistanceEstimate | null;
   origin: DeviceOriginInfo | null;
-  cleanedDetails: string | null;
 }
