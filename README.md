@@ -6,6 +6,22 @@ Instead of displaying raw wireless logs that only security specialists can inter
 
 ---
 
+## Hardware and Dashboard Preview
+
+### ESP32 Scanner Prototype
+
+![ESP32 Scanner Prototype](screenshots/Hardware.jpeg)
+
+*Assembled ESP32 prototype featuring the IR/optical reflection sensor module, dual status and alert LEDs, mode-selection pushbutton, and active piezo buzzer.*
+
+### Web Monitoring Dashboard
+
+| Detection History and Threat Alerts | Trusted Device Management |
+| :---: | :---: |
+| ![Detection History](screenshots/Riwayat.jpeg) | ![Trusted Devices](screenshots/PerangkatSaya.jpeg) |
+
+---
+
 ## How It Works
 
 1. **Multi-Vector Scanning (ESP32):** A compact ESP32 scanner continuously sweeps the surrounding area for optical reflections, hidden Wi-Fi networks, Bluetooth trackers, and suspiciously heavy wireless data streams.
@@ -37,8 +53,9 @@ Instead of displaying raw wireless logs that only security specialists can inter
 
 ```text
 ASW-AntiSpyWare/
-├── sketch_oct1a/
-│   └── sketch_oct1a.ino        # ESP32 multi-vector scanner firmware
+├── firmware/
+│   └── scanner.ino             # ESP32 multi-vector scanner firmware
+├── screenshots/                # Hardware prototype and dashboard previews
 └── src/
     ├── app/
     │   ├── api/record-scan/    # Scan ingestion & vendor/location enrichment API
@@ -66,9 +83,9 @@ ASW-AntiSpyWare/
 
 ## Technology Overview
 
-- **Hardware / Firmware:** ESP32 (Arduino framework), Wi-Fi & BLE stacks, WiFiManager, ArduinoJson
+- **Hardware / Firmware:** ESP32 (Arduino framework), Wi-Fi and BLE stacks, WiFiManager, ArduinoJson
 - **Web Application:** Next.js (App Router), React, TypeScript, Tailwind CSS
-- **Backend & Realtime Data:** Supabase (PostgreSQL and Realtime subscriptions), deployed on Vercel
+- **Backend and Realtime Data:** Supabase (PostgreSQL and Realtime subscriptions)
 
 ---
 
@@ -82,7 +99,7 @@ ASW-AntiSpyWare/
    npm install
    ```
 
-2. Create a `.env.local` file in the root directory:
+2. Create a `.env.local` file in the root directory with your own Supabase project credentials:
 
    ```env
    NEXT_PUBLIC_SUPABASE_URL=your_supabase_project_url
@@ -97,7 +114,13 @@ ASW-AntiSpyWare/
 
 ### ESP32 Firmware
 
-1. Open `sketch_oct1a/sketch_oct1a.ino` in the Arduino IDE with the ESP32 board package installed.
+1. Open `firmware/scanner.ino` in the Arduino IDE with the ESP32 board package installed.
 2. Install required libraries: `WiFiManager` and `ArduinoJson`.
-3. Update the API endpoint URL in the sketch if pointing to your own deployment, then flash to the ESP32.
+3. Update the API endpoint URL in `firmware/scanner.ino` to point to your own web deployment, then flash to the ESP32.
 4. On first boot, connect to the `Privacy_Scanner_Setup` Wi-Fi access point to configure your local network.
+
+---
+
+## Project Status
+
+Completed hardware and web dashboard prototype. The hosted Vercel dashboard and Supabase backend are currently paused and no longer publicly active; the repository remains available for reference and self-hosted setup.
